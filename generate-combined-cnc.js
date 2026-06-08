@@ -3,7 +3,8 @@ const path = require('path');
 const vm = require('vm');
 
 const baseDir = 'C:\\Users\\Liking\\Desktop\\新建文件夹';
-const files = ['数控选择题刷.html', '判断题刷.html', '填空题刷.html'];
+const files = ['数控选择题刷.html', '填空题刷.html'];
+const outlinePath = path.join(baseDir, 'cnc-outline.txt');
 const explanationsPath = path.join(baseDir, 'cnc-explanations.js');
 const explanations = fs.existsSync(explanationsPath) ? require(explanationsPath) : {};
 
@@ -18,8 +19,29 @@ function inferType(items) {
   const first = items[0];
   if (Array.isArray(first.options)) return 'choice';
   if (Array.isArray(first.answers)) return 'fill';
-  if (typeof first.answer === 'boolean') return 'judge';
   throw new Error('未知题型');
+}
+
+function extractJudgeQuestionsFromOutline() {
+  const text = fs.readFileSync(outlinePath, 'utf8');
+  const start = text.indexOf('二、 判断题');
+  const end = text.indexOf('三、单项选择题', start);
+  if (start === -1 || end === -1) throw new Error('未找到提纲判断题区域');
+  const section = text.slice(start, end).replace(/\f/g, '\n');
+  const pattern = /(\d+)\.\s*\(\s*([√×])\s*\)\s*([\s\S]*?)(?=\n\s*\d+\.\s*\(\s*[√×]\s*\)|$)/g;
+  const items = [];
+  let match;
+  while ((match = pattern.exec(section))) {
+    const id = Number(match[1]);
+    const answer = match[2] === '√';
+    const raw = match[3].replace(/\s+/g, ' ').trim();
+    const [titlePart, correctionPart = ''] = raw.split('/');
+    const title = titlePart.trim().replace(/[。；;]*$/, '。');
+    const correction = correctionPart.trim();
+    items.push({ id, text: title, answer, correction });
+  }
+  if (items.length !== 110) throw new Error('判断题数量异常: ' + items.length);
+  return items;
 }
 
 function memoryFor(type, answerText) {
@@ -50,7 +72,9 @@ function normalize(type, q, i) {
   }
   if (type === 'judge') {
     const answerText = q.answer ? '正确' : '错误';
-    return applyExplanation({ id: 'judge-' + number, number, type, title: q.text, answer: q.answer, answerText, memory: memoryFor(type, answerText), explanation: explanationFor(type, answerText) });
+    const memory = q.correction ? '判' + answerText + '；纠错点：' + q.correction + '。' : '判' + answerText + '；按题干关键词直接记。';
+    const explanation = q.answer ? '本题正确。题干表述与复习提纲判断题答案一致，复习时抓住关键词：' + q.text : '本题错误。原句问题在于：' + (q.correction || '题干表述与教材口径不一致') + '。复习时不要只背整句话，要记住被改正后的说法。';
+    return { id: 'judge-' + number, number, type, title: q.text, answer: q.answer, answerText, memory, explanation, correction: q.correction };
   }
   const answerText = q.answers.join('；');
   return applyExplanation({ id: 'fill-' + number, number, type, title: q.text, answers: q.answers, answerText, memory: memoryFor(type, answerText), explanation: explanationFor(type, answerText) });
@@ -61,6 +85,8 @@ const loaded = files.map(file => {
   const type = inferType(raw);
   return { type, questions: raw.map((q, i) => normalize(type, q, i)) };
 });
+
+const judgeQuestions = extractJudgeQuestionsFromOutline().map((q, i) => normalize('judge', q, i));
 
 function programQuestion(id, number, title, memory, lines) {
   return {
@@ -180,15 +206,16 @@ const codeQuestions = [
 
 const bank = {
   choice: loaded.find(x => x.type === 'choice').questions,
-  judge: loaded.find(x => x.type === 'judge').questions,
+  judge: judgeQuestions,
   fill: loaded.find(x => x.type === 'fill').questions,
   code: codeQuestions
 };
 
-const allQuestionIds = [].concat(bank.choice, bank.judge, bank.fill, bank.code).map(q => q.id);
-const coveredIds = allQuestionIds.filter(id => explanations[id]?.memory && explanations[id]?.explanation);
-const missingIds = allQuestionIds.filter(id => !coveredIds.includes(id));
-const uncertainIds = allQuestionIds.filter(id => explanations[id]?.uncertain);
+const allQuestionsForStats = [].concat(bank.choice, bank.judge, bank.fill, bank.code);
+const allQuestionIds = allQuestionsForStats.map(q => q.id);
+const coveredIds = allQuestionsForStats.filter(q => q.memory && q.explanation).map(q => q.id);
+const missingIds = allQuestionsForStats.filter(q => !q.memory || !q.explanation).map(q => q.id);
+const uncertainIds = allQuestionsForStats.filter(q => q.uncertain).map(q => q.id);
 
 const appScript = String.raw`
 const BANK = __BANK__;
